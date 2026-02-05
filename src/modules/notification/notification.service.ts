@@ -2,7 +2,7 @@ import { BadRequestException, HttpStatus, Injectable } from "@nestjs/common";
 import { InjectRepository } from "@nestjs/typeorm";
 import { Repository } from "typeorm";
 import axios from "axios";
-import { NotificationDto,RawNotificationDto } from "./dto/notificationDto.dto";
+import { NotificationDto, RawNotificationDto } from "./dto/notificationDto.dto";
 import { NotificationAdapterFactory } from "./notificationadapters";
 import APIResponse from "src/common/utils/response";
 // import * as FCM from 'fcm-node';
@@ -17,9 +17,9 @@ import { NotificationQueue } from "../notification-queue/entities/notificationQu
 import { AmqpConnection, RabbitSubscribe } from "@nestjs-plus/rabbitmq";
 import { NotificationQueueService } from "../notification-queue/notificationQueue.service";
 import { APIID } from "src/common/utils/api-id.config";
-import {EmailAdapter} from "src/modules/notification/adapters/emailService.adapter";
-import {SmsAdapter} from "src/modules/notification/adapters/smsService.adapter";
-import { WhatsappViaGupshupAdapter } from './adapters/whatsappViaGupshup.adapter';
+import { EmailAdapter } from "src/modules/notification/adapters/emailService.adapter";
+import { SmsAdapter } from "src/modules/notification/adapters/smsService.adapter";
+import { WhatsappViaGupshupAdapter } from "./adapters/whatsappViaGupshup.adapter";
 import {
   SUCCESS_MESSAGES,
   ERROR_MESSAGES,
@@ -47,7 +47,7 @@ export class NotificationService {
     private readonly amqpConnection: AmqpConnection,
     private emailService: EmailAdapter,
     private smsService: SmsAdapter,
-    private whatsappViaGupshup: WhatsappViaGupshupAdapter,
+    private whatsappViaGupshup: WhatsappViaGupshupAdapter
   ) {
     this.fcmkey = this.configService.get("FCM_KEY");
     this.fcmurl = this.configService.get("FCM_URL");
@@ -99,6 +99,9 @@ export class NotificationService {
       }
 
       if (sms && sms.receipients && sms.receipients.length > 0) {
+        LoggerUtil.log(`[SMS] Starting SMS notification for ${sms.receipients.length} recipient(s)`, apiId, userId);
+        LoggerUtil.log(`[SMS] Recipients: ${JSON.stringify(sms.receipients)}`, apiId, userId);
+        LoggerUtil.log(`[SMS] Context: ${context}, Key: ${key}`, apiId, userId);
         const promise = this.notificationHandler(
           "sms",
           sms.receipients,
@@ -124,16 +127,28 @@ export class NotificationService {
         promises.push({ promise, channel: "push" });
       }
       // Process all notification promises
+      LoggerUtil.log(`[NOTIFICATION] Processing ${promises.length} notification promise(s)`, apiId, userId);
       const results = await Promise.allSettled(promises.map((p) => p.promise));
+      LoggerUtil.log(`[NOTIFICATION] All promises settled. Results: ${results.length}`, apiId, userId);
+      
       // Map each result back to the appropriate channel
       if (notificationDto.isQueue) {
         results.forEach((result, index) => {
           const channel = promises[index].channel;
+          LoggerUtil.log(`[${channel.toUpperCase()}] Processing result ${index + 1}/${results.length}, status: ${result.status}`, apiId, userId);
           if (result.status === "fulfilled") {
             const notifications = result.value;
             if (notifications.status === 200) {
               serverResponses[channel].data.push(notifications);
+              LoggerUtil.log(`[${channel.toUpperCase()}] Successfully queued notification`, apiId, userId);
             } else {
+              const errorDetails = {
+                recipient: notifications.recipient,
+                error: notifications.error || notifications.result,
+                status: notifications.status,
+                fullNotification: notifications
+              };
+              LoggerUtil.error(`[${channel.toUpperCase()}] Queue notification failed: ${JSON.stringify(errorDetails, null, 2)}`, null, apiId, userId);
               serverResponses[channel].errors.push({
                 recipient: notifications.recipient,
                 error: notifications.error || notifications.result,
@@ -141,9 +156,18 @@ export class NotificationService {
               });
             }
           } else {
+            const errorDetails = {
+              message: result.reason?.message || 'Unknown error',
+              status: result.reason?.status || 500,
+              stack: result.reason?.stack,
+              name: result.reason?.name,
+              response: result.reason?.response?.data,
+              fullError: result.reason
+            };
+            LoggerUtil.error(`[${channel.toUpperCase()}] Promise rejected in queue mode: ${JSON.stringify(errorDetails, null, 2)}`, result.reason, apiId, userId);
             serverResponses[channel].errors.push({
-              error: result.reason?.message,
-              code: result.reason?.status,
+              error: result.reason?.message || 'Unknown error occurred',
+              code: result.reason?.status || 500,
             });
           }
         });
@@ -156,6 +180,13 @@ export class NotificationService {
               if (notification.status === 200) {
                 serverResponses[channel].data.push(notification);
               } else {
+                const errorDetails = {
+                  recipient: notification.recipient,
+                  error: notification.error || notification.result,
+                  status: notification.status,
+                  fullNotification: notification
+                };
+                LoggerUtil.error(`[${channel.toUpperCase()}] Notification failed for recipient ${notification.recipient}: ${JSON.stringify(errorDetails, null, 2)}`, null, apiId, userId);
                 serverResponses[channel].errors.push({
                   recipient: notification.recipient,
                   error: notification.error || notification.result,
@@ -259,28 +290,53 @@ export class NotificationService {
 
       if (notificationDto.isQueue) {
         try {
+          LoggerUtil.log(`[${channel.toUpperCase()}] Saving ${notificationDataArray.length} notification(s) to queue`, null, userId);
           const saveQueue = await this.saveNotificationQueue(
             notificationDataArray
           );
           if (saveQueue.length === 0) {
+            LoggerUtil.error(`[${channel.toUpperCase()}] Queue save returned empty array`, null, null, userId);
             throw new Error(ERROR_MESSAGES.NOTIFICATION_QUEUE_SAVE_FAILED);
           }
+          LoggerUtil.log(`[${channel.toUpperCase()}] Successfully saved ${saveQueue.length} notification(s) to queue`, null, userId);
           return {
             status: 200,
             message: SUCCESS_MESSAGES.NOTIFICATION_QUEUE_SAVE_SUCCESSFULLY,
           };
         } catch (error) {
           LoggerUtil.error(
-            ERROR_MESSAGES.NOTIFICATION_QUEUE_SAVE_FAILED,
+            `[${channel.toUpperCase()}] ${ERROR_MESSAGES.NOTIFICATION_QUEUE_SAVE_FAILED}`,
             error,
             SUCCESS_MESSAGES.MESSAGES_SAVING_IN_QUEUE,
             userId
           );
+          LoggerUtil.error(`[${channel.toUpperCase()}] Queue save error details: ${JSON.stringify({
+            message: error?.message,
+            stack: error?.stack,
+            name: error?.name,
+            notificationCount: notificationDataArray.length
+          }, null, 2)}`, error, null, userId);
           throw new Error(ERROR_MESSAGES.NOTIFICATION_QUEUE_SAVE_FAILED);
         }
       } else {
-        const adapter = this.adapterFactory.getAdapter(type);
-        return adapter.sendNotification(notificationDataArray);
+        LoggerUtil.log(`[${channel.toUpperCase()}] Sending ${notificationDataArray.length} notification(s) directly via adapter`, null, userId);
+        LoggerUtil.log(`[${channel.toUpperCase()}] Notification data: ${JSON.stringify(notificationDataArray.map(n => ({ recipient: n.recipient, body: n.body?.substring(0, 50) + '...' })), null, 2)}`, null, userId);
+        try {
+          const adapter = this.adapterFactory.getAdapter(type);
+          const result = await adapter.sendNotification(notificationDataArray);
+          LoggerUtil.log(`[${channel.toUpperCase()}] Adapter returned result: ${JSON.stringify(result?.map ? result.map(r => ({ recipient: r.recipient, status: r.status })) : result, null, 2)}`, null, userId);
+          return result;
+        } catch (error) {
+          LoggerUtil.error(`[${channel.toUpperCase()}] Adapter sendNotification failed`, error, null, userId);
+          LoggerUtil.error(`[${channel.toUpperCase()}] Adapter error details: ${JSON.stringify({
+            message: error?.message,
+            stack: error?.stack,
+            name: error?.name,
+            response: error?.response?.data,
+            status: error?.response?.status
+          }, null, 2)}`, error, null, userId);
+          throw error;
+        }
       }
     }
   }
@@ -461,12 +517,41 @@ export class NotificationService {
   async saveNotificationLogs(notificationLogs: NotificationLog) {
     try {
       await this.notificationLogRepository.save(notificationLogs);
+      LoggerUtil.log(`Notification log saved successfully for recipient: ${notificationLogs.recipient}`);
     } catch (e) {
+      // Extract safe error details (avoid circular JSON)
+      const errorMessage = e?.message || e?.name || String(e) || 'Unknown error';
+      const errorDetails = {
+        message: errorMessage,
+        name: e?.name,
+        code: e?.code,
+        sqlState: e?.sqlState,
+        sqlMessage: e?.sqlMessage,
+        stack: e?.stack ? String(e.stack).substring(0, 500) : undefined
+      };
+      const safeErrorString = JSON.stringify(errorDetails, null, 2);
+      
       LoggerUtil.error(
-        `error ${e}`,
-        ERROR_MESSAGES.NOTIFICATION_LOG_SAVE_FAILED
+        ERROR_MESSAGES.NOTIFICATION_LOG_SAVE_FAILED,
+        safeErrorString
       );
-      throw new Error(ERROR_MESSAGES.NOTIFICATION_LOG_SAVE_FAILED);
+      
+      // Log the notification data that failed to save for debugging
+      LoggerUtil.error(
+        `Failed to save notification log data: ${JSON.stringify({
+          recipient: notificationLogs.recipient,
+          type: notificationLogs.type,
+          context: notificationLogs.context,
+          action: notificationLogs.action,
+          status: notificationLogs.status
+        }, null, 2)}`,
+        safeErrorString
+      );
+      
+      // Don't throw - log saving failure shouldn't break the notification sending
+      // The notification was already sent, we just couldn't log it
+      // If you want to throw, uncomment the line below:
+      // throw new Error(`${ERROR_MESSAGES.NOTIFICATION_LOG_SAVE_FAILED}: ${errorMessage}`);
     }
   }
 
@@ -579,17 +664,17 @@ export class NotificationService {
       sms: { data: [], errors: [] },
       whatsapp: { data: [], errors: [] },
     };
-  
+
     try {
       const { email, sms, whatsapp } = rawNotificationDto;
-      
+
       const promises: Array<{ promise: Promise<any>; channel: string }> = [];
-  
+
       if (email && email.to && email.to.length > 0) {
         if (!email.subject || !email.body) {
-          throw new BadRequestException('Email subject and body are required');
+          throw new BadRequestException("Email subject and body are required");
         }
-        const emailPromises = email.to.map(to => {
+        const emailPromises = email.to.map((to) => {
           const singleEmailData = {
             to: to,
             from: email.from || process.env.DEFAULT_EMAIL_SENDER,
@@ -599,20 +684,20 @@ export class NotificationService {
           };
           return this.emailService.sendRawEmails(singleEmailData);
         });
-        
-        promises.push({ 
-          promise: Promise.all(emailPromises), 
-          channel: 'email' 
+
+        promises.push({
+          promise: Promise.all(emailPromises),
+          channel: "email",
         });
       }
-  
+
       if (sms && sms.to && sms.to.length > 0) {
         if (!sms.body) {
-          throw new BadRequestException('SMS body is required');
+          throw new BadRequestException("SMS body is required");
         }
-        
+
         // Fixed: Use sms properties instead of email properties
-        const smsPromises = sms.to.map(recipient => {
+        const smsPromises = sms.to.map((recipient) => {
           const singleSmsData = {
             to: recipient,
             from: sms.from || process.env.DEFAULT_SMS_SENDER,
@@ -620,84 +705,91 @@ export class NotificationService {
           };
           return this.smsService.sendRawSmsMessages(singleSmsData);
         });
-        
-        promises.push({ 
-          promise: Promise.all(smsPromises), 
-          channel: 'sms' 
+
+        promises.push({
+          promise: Promise.all(smsPromises),
+          channel: "sms",
         });
       }
-  
+
       if (whatsapp && whatsapp.to && whatsapp.to.length > 0) {
         if (!whatsapp.templateId || !whatsapp.templateParams) {
-          throw new BadRequestException('WhatsApp templateId and templateParams are required for raw sending.');
-        }
-        
-        if (!whatsapp.gupshupSource || !whatsapp.gupshupApiKey) {
-          throw new BadRequestException('WhatsApp gupshupSource and gupshupApiKey are required for raw sending.');
+          throw new BadRequestException(
+            "WhatsApp templateId and templateParams are required for raw sending."
+          );
         }
 
-        const whatsappPromises = whatsapp.to.map(recipient => {
+        if (!whatsapp.gupshupSource || !whatsapp.gupshupApiKey) {
+          throw new BadRequestException(
+            "WhatsApp gupshupSource and gupshupApiKey are required for raw sending."
+          );
+        }
+
+        const whatsappPromises = whatsapp.to.map((recipient) => {
           const singleWhatsappData = {
             to: recipient,
             templateId: whatsapp.templateId,
             templateParams: whatsapp.templateParams,
             gupshupSource: whatsapp.gupshupSource,
-            gupshupApiKey: whatsapp.gupshupApiKey
+            gupshupApiKey: whatsapp.gupshupApiKey,
           };
           // Use the dedicated template sending method from the adapter
-          return this.whatsappViaGupshup.sendTemplateMessage(singleWhatsappData);
+          return this.whatsappViaGupshup.sendTemplateMessage(
+            singleWhatsappData
+          );
         });
-        
-        promises.push({ 
-          promise: Promise.all(whatsappPromises), 
-          channel: 'whatsapp' 
+
+        promises.push({
+          promise: Promise.all(whatsappPromises),
+          channel: "whatsapp",
         });
       }
-      
-      const results = await Promise.allSettled(promises.map(p => p.promise));
-      
-       results.forEach((result, index) => {
+
+      const results = await Promise.allSettled(promises.map((p) => p.promise));
+
+      results.forEach((result, index) => {
         const channel = promises[index].channel;
-      
+
         if (!serverResponses[channel]) {
           serverResponses[channel] = { data: [], errors: [] };
         }
-      
-        if (result.status === 'fulfilled') {
+
+        if (result.status === "fulfilled") {
           const notifications = (result.value || []).flat();
-          console.log(result.value,"Shubham");
-          notifications.forEach(notification => {
+          console.log(result.value, "Shubham");
+          notifications.forEach((notification) => {
             const status = notification.status;
-            
+
             if (status === 200) {
               serverResponses[channel].data.push(notification);
             } else {
               serverResponses[channel].errors.push({
-                recipient: notification.recipient || notification.to || 'unknown',
-                error: notification.error || notification.message || 'Unknown error',
+                recipient:
+                  notification.recipient || notification.to || "unknown",
+                error:
+                  notification.error || notification.message || "Unknown error",
                 code: status || 500,
               });
             }
           });
         } else {
           serverResponses[channel].errors.push({
-            error: result.reason?.message || 'Unhandled rejection',
+            error: result.reason?.message || "Unhandled rejection",
             code: result.reason?.status || 500,
           });
         }
       });
-      
+
       // Filter empty channels
       const finalResponses = Object.fromEntries(
         Object.entries(serverResponses).filter(
           ([_, { data, errors }]) => data.length > 0 || errors.length > 0
         )
       );
-      
+
       return response
         .status(HttpStatus.OK)
-        .json(APIResponse.success(apiId, finalResponses, 'OK'));
-      
+        .json(APIResponse.success(apiId, finalResponses, "OK"));
     } catch (e) {
       LoggerUtil.error(`Error: ${e}`, e, apiId, userId);
       throw e;

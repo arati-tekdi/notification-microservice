@@ -100,11 +100,26 @@ export class SmsAdapter implements NotificationServiceInterface {
                     result: SUCCESS_MESSAGES.SMS_NOTIFICATION_SEND_SUCCESSFULLY,
                 });
             } catch (error) {
-                LoggerUtil.error('Failed to send SMS notification', error);
+                // Extract proper error details from AWS SDK error (avoid circular references)
+                const errorMessage = error?.message || error?.name || error?.toString() || 'Unknown error';
+                const errorDetails = {
+                    message: errorMessage,
+                    name: error?.name,
+                    code: error?.$metadata?.httpStatusCode || error?.code,
+                    requestId: error?.$metadata?.requestId,
+                    awsError: error?.$fault,
+                    stack: error?.stack ? String(error.stack).substring(0, 500) : undefined // Limit stack trace length
+                };
+                
+                // Convert error to safe string representation (avoid circular JSON)
+                const safeErrorString = JSON.stringify(errorDetails, null, 2);
+                LoggerUtil.error('Failed to send SMS notification', safeErrorString);
+                
                 results.push({
                     recipient: notificationData.recipient,
                     status: 'error',
-                    error: `SMS not sent: ${JSON.stringify(error)}`,
+                    error: `SMS not sent: ${errorMessage}`,
+                    errorDetails: errorDetails
                 });
             }
         }
@@ -164,10 +179,23 @@ export class SmsAdapter implements NotificationServiceInterface {
             await this.notificationServices.saveNotificationLogs(notificationLogs);
             return response;
         } catch (error) {
-            LoggerUtil.error(ERROR_MESSAGES.SMS_NOTIFICATION_FAILED, error);
-            LoggerUtil.error(`Full error details: ${JSON.stringify(error, null, 2)}`);
+            // Extract proper error details from AWS SDK error (avoid circular references)
+            const errorMessage = error?.message || error?.name || error?.toString() || 'Unknown error';
+            const errorDetails = {
+                message: errorMessage,
+                name: error?.name,
+                code: error?.$metadata?.httpStatusCode || error?.code,
+                requestId: error?.$metadata?.requestId,
+                awsError: error?.$fault,
+                stack: error?.stack ? String(error.stack).substring(0, 500) : undefined // Limit stack trace length
+            };
+            
+            // Convert error to safe string representation (avoid circular JSON)
+            const safeErrorString = JSON.stringify(errorDetails, null, 2);
+            LoggerUtil.error(ERROR_MESSAGES.SMS_NOTIFICATION_FAILED, safeErrorString);
+            
             notificationLogs.status = false;
-            notificationLogs.error = error.toString();
+            notificationLogs.error = `${errorMessage} | Code: ${errorDetails.code} | RequestId: ${errorDetails.requestId || 'N/A'}`;
             await this.notificationServices.saveNotificationLogs(notificationLogs);
             throw error;
         }
@@ -187,6 +215,9 @@ export class SmsAdapter implements NotificationServiceInterface {
     }
 
     private async sendViaAwsSns(notificationData) {
+        LoggerUtil.log(`AWS SNS - Sender ID: ${this.awsSmsSenderId}`);
+        LoggerUtil.log(`AWS SNS - Sending to: +91${notificationData.recipient}`);
+        
         const command = new PublishCommand({
             Message: notificationData.body,
             PhoneNumber: `+91${notificationData.recipient}`,
@@ -202,7 +233,25 @@ export class SmsAdapter implements NotificationServiceInterface {
             },
         });
 
-        return await this.snsClient.send(command);
+        try {
+            const response = await this.snsClient.send(command);
+            LoggerUtil.log(`AWS SNS - Message published successfully. MessageId: ${response.MessageId}`);
+            return response;
+        } catch (error) {
+            // Log detailed AWS error information
+            const awsError = {
+                name: error?.name,
+                message: error?.message,
+                code: error?.$metadata?.httpStatusCode || error?.code,
+                requestId: error?.$metadata?.requestId,
+                fault: error?.$fault,
+                region: this.configService.get('AWS_REGION'),
+                phoneNumber: `+91${notificationData.recipient}`,
+                senderId: this.awsSmsSenderId
+            };
+            LoggerUtil.error(`AWS SNS Publish failed: ${JSON.stringify(awsError, null, 2)}`);
+            throw error;
+        }
     }
 
     private async sendRawSms(smsData: RawSmsData) {
@@ -263,9 +312,23 @@ export class SmsAdapter implements NotificationServiceInterface {
             await this.notificationServices.saveNotificationLogs(notificationLog);
             return response;
         } catch (error) {
+            // Extract proper error details from AWS SDK error (avoid circular references)
+            const errorMessage = error?.message || error?.name || error?.toString() || 'Unknown error';
+            const errorDetails = {
+                message: errorMessage,
+                name: error?.name,
+                code: error?.$metadata?.httpStatusCode || error?.code,
+                requestId: error?.$metadata?.requestId,
+                awsError: error?.$fault,
+                stack: error?.stack ? String(error.stack).substring(0, 500) : undefined // Limit stack trace length
+            };
+            
+            // Convert error to safe string representation (avoid circular JSON)
+            const safeErrorString = JSON.stringify(errorDetails, null, 2);
+            LoggerUtil.error(`Raw SMS send failed`, safeErrorString);
+            
             notificationLog.status = false;
-            // Safe error logging - avoid circular references
-            notificationLog.error = error.message || error.toString();
+            notificationLog.error = `${errorMessage} | Code: ${errorDetails.code} | RequestId: ${errorDetails.requestId || 'N/A'}`;
             await this.notificationServices.saveNotificationLogs(notificationLog);
             throw error;
         }
@@ -304,11 +367,22 @@ export class SmsAdapter implements NotificationServiceInterface {
             }
           }
           catch (error) {
-            LoggerUtil.error(ERROR_MESSAGES.SMS_NOTIFICATION_FAILED, error);
+            // Extract safe error details (avoid circular references)
+            const errorMessage = error?.message || error?.name || error?.toString() || 'Unknown error';
+            const errorDetails = {
+              message: errorMessage,
+              name: error?.name,
+              code: error?.$metadata?.httpStatusCode || error?.code || error?.response?.status,
+              requestId: error?.$metadata?.requestId,
+              stack: error?.stack ? String(error.stack).substring(0, 500) : undefined
+            };
+            const safeErrorString = JSON.stringify(errorDetails, null, 2);
+            
+            LoggerUtil.error(ERROR_MESSAGES.SMS_NOTIFICATION_FAILED, safeErrorString);
             results.push({
               recipient: singleSmsData.to,
               status: 500,
-              error: error.message || error.toString()
+              error: errorMessage
             });
           }
         }
@@ -375,8 +449,19 @@ export class SmsAdapter implements NotificationServiceInterface {
             LoggerUtil.log('MSG91 Response: ' + JSON.stringify(response.data, null, 2));
             return response;
         } catch (error) {
-            console.error('MSG91 API Error:', error);
-            LoggerUtil.error('MSG91 API Error Details:', error);
+            // Extract safe error details (avoid circular references)
+            const errorMessage = error?.message || error?.name || error?.toString() || 'Unknown error';
+            const errorDetails = {
+                message: errorMessage,
+                name: error?.name,
+                code: error?.response?.status || error?.code,
+                responseData: error?.response?.data,
+                stack: error?.stack ? String(error.stack).substring(0, 500) : undefined
+            };
+            const safeErrorString = JSON.stringify(errorDetails, null, 2);
+            
+            console.error('MSG91 API Error:', errorMessage);
+            LoggerUtil.error('MSG91 API Error Details:', safeErrorString);
             
             if (error.response) {
                 console.error('MSG91 Error Response Status:', error.response.status);
